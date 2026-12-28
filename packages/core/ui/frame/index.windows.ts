@@ -8,6 +8,7 @@ import { ImageSource } from '../../image-source';
 import { isFontIconURI } from '../../utils';
 // @ts-ignore
 import { getFontFamilyCached } from '../styling/font';
+import { bindKeyboardAccelerator } from '../core/view/winrt-events.windows';
 
 export * from './frame-common';
 
@@ -159,7 +160,8 @@ export class Frame extends FrameBase {
 		this._setupBackNavigationShortcuts();
 	}
 
-	private _backAccelHandlers: any[] = [];
+	private _backAccelDisposers: Array<() => void> = [];
+	private _actionItemButtons: any[] = [];
 
 	// On Windows desktop there is no hardware/gesture back, so a page with `actionBarHidden` (no action
 	// bar → no back button) traps the user. Register the standard desktop back shortcuts (Alt+Left and the
@@ -172,24 +174,15 @@ export class Frame extends FrameBase {
 		try { root.KeyboardAcceleratorPlacementMode = 1; } catch (_e) { }
 		const that = new WeakRef(this);
 		const addAccel = (key: number, modifiers: number) => {
-			try {
-				const accel = new Microsoft.UI.Xaml.Input.KeyboardAccelerator();
-				(accel as any).Key = key;
-				(accel as any).Modifiers = modifiers;
-				const handler = NSWinRT.asDelegate(
-					'Windows.Foundation.TypedEventHandler`2<Microsoft.UI.Xaml.Input.KeyboardAccelerator,Microsoft.UI.Xaml.Input.KeyboardAcceleratorInvokedEventArgs>',
-					(_s: any, e: any) => {
-						const owner = that.deref();
-						if (owner?.canGoBack()) {
-							owner.goBack();
-							try { (e as any).Handled = true; } catch (_e) {}
-						}
+			this._backAccelDisposers.push(
+				bindKeyboardAccelerator(root, key, modifiers, (_s: any, e: any) => {
+					const owner = that.deref();
+					if (owner?.canGoBack()) {
+						owner.goBack();
+						try { (e as any).Handled = true; } catch (_e) {}
 					}
-				);
-				(accel as any).Invoked = handler as never;
-				this._backAccelHandlers.push(handler);
-				root.KeyboardAccelerators.Append(accel);
-			} catch (_e) { }
+				})
+			);
 		};
 		// VirtualKey: Left = 37, GoBack (browser back) = 166. VirtualKeyModifiers: None = 0, Menu (Alt) = 2.
 		addAccel(37, 2); // Alt+Left
@@ -627,13 +620,29 @@ export class Frame extends FrameBase {
 		this._rebuildActionItems(page);
 	}
 
+	private _clearActionItemButtons(): void {
+		for (const btn of this._actionItemButtons) {
+			try { btn.Click = null; } catch (_e) {}
+		}
+		this._actionItemButtons.length = 0;
+		this._actionItemDelegates.length = 0;
+	}
+
 	public disposeNativeView(): void {
+		for (const dispose of this._backAccelDisposers) {
+			try { dispose(); } catch (_e) {}
+		}
+		this._backAccelDisposers.length = 0;
+		if (this._backButton) {
+			try { (this._backButton as any).Click = null; } catch (_e) {}
+		}
+		this._backButtonDelegate = null;
+		this._clearActionItemButtons();
 		this._flushPageCache();
 		this._titleArea = null;
 		this._titleViewNative = null;
 		this._titleBlock = null;
 		this._actionArea = null;
-		this._actionItemDelegates.length = 0;
 		super.disposeNativeView?.();
 	}
 
@@ -655,7 +664,7 @@ export class Frame extends FrameBase {
 		const area = this._actionArea;
 		if (!area) return;
 		// Clear existing buttons and release old delegate GC-guards.
-		this._actionItemDelegates.length = 0;
+		this._clearActionItemButtons();
 		const children = area.Children;
 		const size = children.Size ?? 0;
 		for (let i = size - 1; i >= 0; i--) {
@@ -667,6 +676,7 @@ export class Frame extends FrameBase {
 				const btn = new Microsoft.UI.Xaml.Controls.Button();
 				const del = NSWinRT.asDelegate('Microsoft.UI.Xaml.RoutedEventHandler', () => item._raiseTap());
 				this._actionItemDelegates.push(del); // keep alive until next rebuild
+				this._actionItemButtons.push(btn);
 				btn.Click = del as never;
 				if (this._abFgBrush) {
 					btn.Foreground = this._abFgBrush;

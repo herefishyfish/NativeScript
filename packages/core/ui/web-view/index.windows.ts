@@ -26,6 +26,9 @@ export class WebView extends WebViewBase {
 	private _ready = false;
 	private _pending: Array<() => void> = [];
 	private _currentUrl = '';
+	private _disposeGen = 0;
+	private _navigationStartingDelegate: any = null;
+	private _navigationCompletedDelegate: any = null;
 
 	constructor() {
 		super();
@@ -40,29 +43,45 @@ export class WebView extends WebViewBase {
 		super.initNativeView();
 
 		const nativeView = this.nativeViewProtected as any;
+		const ref = new WeakRef(this);
 
-		nativeView.NavigationStarting = NSWinRT.asDelegate(
+		this._navigationStartingDelegate = NSWinRT.asDelegate(
 			'Windows.Foundation.TypedEventHandler`2<Microsoft.UI.Xaml.Controls.WebView2,Microsoft.Web.WebView2.Core.CoreWebView2NavigationStartingEventArgs>',
 			(_sender: any, args: any) => {
-				const url = args?.Uri ?? this._currentUrl;
-				this._currentUrl = url;
-				this._onLoadStarted(url, undefined);
+				const owner = ref.deref();
+				if (!owner) {
+					return;
+				}
+				const url = args?.Uri ?? owner._currentUrl;
+				owner._currentUrl = url;
+				owner._onLoadStarted(url, undefined);
 			}
 		);
+		nativeView.NavigationStarting = this._navigationStartingDelegate;
 
-		nativeView.NavigationCompleted = NSWinRT.asDelegate(
+		this._navigationCompletedDelegate = NSWinRT.asDelegate(
 			'Windows.Foundation.TypedEventHandler`2<Microsoft.UI.Xaml.Controls.WebView2,Microsoft.Web.WebView2.Core.CoreWebView2NavigationCompletedEventArgs>',
 			(_sender: any, args: any) => {
+				const owner = ref.deref();
+				if (!owner) {
+					return;
+				}
 				const success = args?.IsSuccess !== false;
-				this._onLoadFinished(this._currentUrl, success ? undefined : String(args?.WebErrorStatus ?? 'navigation failed'));
+				owner._onLoadFinished(owner._currentUrl, success ? undefined : String(args?.WebErrorStatus ?? 'navigation failed'));
 			}
 		);
+		nativeView.NavigationCompleted = this._navigationCompletedDelegate;
 
+		const initGen = this._disposeGen;
 		NSWinRT.toPromise(this._windows.EnsureCoreWebView2Async())
 			.then(() => {
-				this._ready = true;
-				const pending = this._pending;
-				this._pending = [];
+				const owner = ref.deref();
+				if (!owner || owner._disposeGen !== initGen || owner.nativeViewProtected !== nativeView) {
+					return;
+				}
+				owner._ready = true;
+				const pending = owner._pending;
+				owner._pending = [];
 				for (const op of pending) {
 					try {
 						op();
@@ -73,6 +92,16 @@ export class WebView extends WebViewBase {
 	}
 
 	disposeNativeView(): void {
+		this._disposeGen += 1;
+		const nativeView = this.nativeViewProtected as any;
+		if (nativeView) {
+			try { nativeView.NavigationStarting = null; } catch (_e) {}
+			try { nativeView.NavigationCompleted = null; } catch (_e) {}
+			try { nativeView.Close?.(); } catch (_e) {}
+		}
+		this._windows = null as any;
+		this._navigationStartingDelegate = null;
+		this._navigationCompletedDelegate = null;
 		this._pending = [];
 		this._ready = false;
 		super.disposeNativeView();

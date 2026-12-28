@@ -6,6 +6,7 @@ import { colorProperty } from '../styling/style-properties';
 import { Color } from '../../color';
 import type { CoreTypes } from '../../core-types';
 import { nativeChildIndex } from '../core/view/native-children.windows';
+import { bindKeyDown } from '../core/view/winrt-events.windows';
 
 const KEYBOARD_SCOPE: Record<string, number> = {
 	number: 29,
@@ -34,10 +35,11 @@ function applyInputScope(nativeView: Microsoft.UI.Xaml.Controls.TextBox, kbType:
 export class TextField extends TextFieldBase {
 	declare nativeViewProtected: Microsoft.UI.Xaml.Controls.TextBox | Microsoft.UI.Xaml.Controls.PasswordBox;
 	private _isSecure = false;
-	private _keyDownDelegate: Microsoft.UI.Xaml.Input.KeyEventHandler | null = null;
+	private _returnKeyDispose: (() => void) | null = null;
 
 	// Declared so TS sees it through the common base; re-attached after the secure view swap.
 	declare _attachTextChangeListener: () => void;
+	declare _detachTextChangeListener: (target?: Microsoft.UI.Xaml.Controls.TextBox | Microsoft.UI.Xaml.Controls.PasswordBox | null) => void;
 
 	public createNativeView(): Microsoft.UI.Xaml.Controls.TextBox | Microsoft.UI.Xaml.Controls.PasswordBox {
 		// `secure` is parsed before the native view is created; pick the correct control up-front.
@@ -51,6 +53,11 @@ export class TextField extends TextFieldBase {
 		super.initNativeView(); // wires TextChanged/PasswordChanged from editable-text-base
 		this._attachReturnKeyListener();
 		this._neutralizeStateBackgrounds();
+	}
+
+	public disposeNativeView(): void {
+		this._detachReturnKeyListener();
+		super.disposeNativeView();
 	}
 
 	// WinUI TextBox/PasswordBox swap their background to light theme brushes
@@ -72,25 +79,24 @@ export class TextField extends TextFieldBase {
 	}
 
 	public _attachReturnKeyListener(): void {
+		this._detachReturnKeyListener();
 		const nv = this.nativeViewProtected;
 		if (!nv) {
 			return;
 		}
 		const ref = new WeakRef(this);
-		this._keyDownDelegate = NSWinRT.asDelegate('Microsoft.UI.Xaml.Input.KeyEventHandler', (_sender: any, e: Microsoft.UI.Xaml.Input.KeyRoutedEventArgs) => {
+		this._returnKeyDispose = bindKeyDown(nv, (_sender: any, e: Microsoft.UI.Xaml.Input.KeyRoutedEventArgs) => {
 			if (e.Key === Windows.System.VirtualKey.Enter) {
 				const owner = ref.deref();
 				if (owner) owner.notify({ eventName: TextFieldBase.returnPressEvent, object: owner });
 			}
 		});
-		// handledEventsToo: Enter still arrives when the TextBox handles it. A runtime that can't
-		// box the handler for AddHandler throws; the KeyDown event is the fallback.
-		try {
-			nv.AddHandler(Microsoft.UI.Xaml.UIElement.KeyDownEvent, this._keyDownDelegate, true);
-		} catch (_e) {
-			try {
-				(nv as Microsoft.UI.Xaml.UIElement).KeyDown = this._keyDownDelegate;
-			} catch (_e2) {}
+	}
+
+	private _detachReturnKeyListener(): void {
+		if (this._returnKeyDispose) {
+			this._returnKeyDispose();
+			this._returnKeyDispose = null;
 		}
 	}
 
@@ -102,6 +108,8 @@ export class TextField extends TextFieldBase {
 		this._isSecure = !!value;
 
 		const prev = this.nativeViewProtected;
+		this._detachTextChangeListener(prev);
+		this._detachReturnKeyListener();
 		// Carry the value across the swap from the JS model (source of truth), not off `prev`.
 		const currentText = this.text ?? '';
 
@@ -143,6 +151,7 @@ export class TextField extends TextFieldBase {
 		}
 		this._attachTextChangeListener();
 		this._attachReturnKeyListener();
+		this._neutralizeStateBackgrounds();
 	}
 
 	[hintProperty.setNative](value: string) {

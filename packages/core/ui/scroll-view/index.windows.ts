@@ -33,7 +33,8 @@ export class ScrollView extends ScrollViewBase {
 	}
 
 	public disposeNativeView(): void {
-		this._scrollToken = null;
+		this.detachNative();
+		this._windows = null as any;
 		super.disposeNativeView();
 	}
 
@@ -157,7 +158,8 @@ export class ScrollView extends ScrollViewBase {
 
 	protected detachNative(): void {
 		const viewer = this.windows;
-		if (!viewer) {
+		if (!viewer || this._scrollToken === null) {
+			this._scrollToken = null;
 			return;
 		}
 
