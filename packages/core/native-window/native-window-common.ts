@@ -10,7 +10,7 @@ import type { StyleScope } from '../ui/styling/style-scope';
 import type { MediaQueryContext } from '../media-query-list';
 import { applyAccessibilityCssToRoot, readyInitAccessibilityCssHelper, readyInitFontScale } from '../accessibility/accessibility-common';
 import { SDK_VERSION } from '../utils/constants';
-import type { NativeWindowEventData, NativeWindowEventName, WindowLayoutDirectionChangedEventData, WindowOrientationChangedEventData, WindowSystemAppearanceChangedEventData } from './native-window-interfaces';
+import type { NativeWindowEventData, NativeWindowEventName, WindowClosingEventData, WindowCustomTitleBarOptions, WindowLayoutDirectionChangedEventData, WindowOrientationChangedEventData, WindowRect, WindowSystemAppearanceChangedEventData } from './native-window-interfaces';
 import type { AndroidActivityEventData, AndroidActivityBundleEventData, AndroidActivityResultEventData, AndroidActivityBackPressedEventData, AndroidActivityNewIntentEventData, AndroidActivityRequestPermissionsEventData, SceneEventData, SceneOpenURLContextsEventData, SceneContinueUserActivityEventData, ScenePerformActionForShortcutItemEventData } from '../application/application-interfaces';
 import { NativeWindowEvents } from './native-window-interfaces';
 import { getAutoSystemAppearanceChanged } from '../application/helpers-common';
@@ -208,6 +208,23 @@ export abstract class NativeWindow extends WindowBase {
 		return this._layoutDirection;
 	}
 
+	get isMaximized(): boolean | undefined {
+		return undefined;
+	}
+
+	get isMinimized(): boolean | undefined {
+		return undefined;
+	}
+
+	minimize?(): void;
+	maximize?(): void;
+	restore?(): void;
+	setMinSize?(width: number | null, height: number | null): void;
+	setMaxSize?(width: number | null, height: number | null): void;
+	setCustomTitleBar?(enabled: boolean, options?: WindowCustomTitleBarOptions): boolean;
+	setDragRegions?(dragRects: WindowRect[], passthroughRects?: WindowRect[], maximizeRects?: WindowRect[]): boolean;
+	setIcon?(iconPath: string): boolean;
+
 	// --- Typed event overloads ---
 
 	// The whole set is repeated here: TypeScript only accepts an override whose overloads
@@ -217,6 +234,7 @@ export abstract class NativeWindow extends WindowBase {
 	on(event: 'deactivate', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'background', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'foreground', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
+	on(event: 'closing', callback: (data: WindowClosingEventData) => void, thisArg?: any): void;
 	on(event: 'close', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'attached', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'detached', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
@@ -247,6 +265,18 @@ export abstract class NativeWindow extends WindowBase {
 	on(eventName: string, callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(eventName: string, callback: (data: any) => void, thisArg?: any): void {
 		super.on(eventName, callback, thisArg);
+	}
+
+	once(event: 'closing', callback: (data: WindowClosingEventData) => void, thisArg?: any): void;
+	once(eventName: string, callback: (data: any) => void, thisArg?: any): void;
+	once(eventName: string, callback: (data: any) => void, thisArg?: any): void {
+		super.once(eventName, callback, thisArg);
+	}
+
+	off(event: 'closing', callback?: (data: WindowClosingEventData) => void, thisArg?: any): void;
+	off(eventName: string, callback?: (data: any) => void, thisArg?: any): void;
+	off(eventName: string, callback?: (data: any) => void, thisArg?: any): void {
+		super.off(eventName, callback, thisArg);
 	}
 
 	/**

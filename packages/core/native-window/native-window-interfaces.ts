@@ -1,3 +1,4 @@
+import type { IColor } from '../color/color-types';
 import type { CoreTypes } from '../core-types';
 import type { EventData } from '../data/observable';
 import type { View } from '../ui/core/view';
@@ -16,6 +17,11 @@ export const NativeWindowEvents = {
 	background: 'background',
 	/** Fired when the window enters the foreground. */
 	foreground: 'foreground',
+	/**
+	 * Fired when the user or app requests to close a desktop window, before teardown.
+	 * Set `args.cancel = true` to prevent the window from closing.
+	 */
+	closing: 'closing',
 	/**
 	 * Fired when the window session ends for good. Fires at most once per window;
 	 * every listener on the window is dropped right after it is dispatched.
@@ -113,6 +119,44 @@ export interface WindowBaseEventData extends EventData {
 export interface NativeWindowEventData extends WindowBaseEventData {
 	/** The NativeWindow that emitted the event. */
 	window: NativeWindow;
+}
+
+/**
+ * Event data for the cancelable `closing` event of a desktop NativeWindow.
+ */
+export interface WindowClosingEventData extends NativeWindowEventData {
+	/** Set to `true` to prevent the window from closing. */
+	cancel: boolean;
+}
+
+/**
+ * Rectangle in device-independent pixels (DIPs) relative to the window client origin.
+ */
+export interface WindowRect {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+/**
+ * RGBA color channels (0-255) for custom window title bar buttons.
+ */
+export type WindowTitleBarColor = Pick<IColor, 'r' | 'g' | 'b'> & { a?: number };
+
+/**
+ * Options for customizing the desktop window title bar.
+ */
+export interface WindowCustomTitleBarOptions {
+	preferredHeightOption?: 'standard' | 'tall' | 'collapsed';
+	buttonBackgroundColor?: WindowTitleBarColor;
+	buttonInactiveBackgroundColor?: WindowTitleBarColor;
+	buttonForegroundColor?: WindowTitleBarColor;
+	buttonInactiveForegroundColor?: WindowTitleBarColor;
+	buttonHoverBackgroundColor?: WindowTitleBarColor;
+	buttonHoverForegroundColor?: WindowTitleBarColor;
+	buttonPressedBackgroundColor?: WindowTitleBarColor;
+	buttonPressedForegroundColor?: WindowTitleBarColor;
 }
 
 /**

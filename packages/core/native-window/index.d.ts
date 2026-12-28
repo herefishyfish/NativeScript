@@ -3,7 +3,7 @@ import type { CoreTypes } from '../core-types';
 import type { View } from '../ui/core/view';
 import type { NavigationEntry } from '../ui/frame/frame-interfaces';
 import type { AndroidActivityEventData, AndroidActivityBundleEventData, AndroidActivityResultEventData, AndroidActivityBackPressedEventData, AndroidActivityNewIntentEventData, AndroidActivityRequestPermissionsEventData, SceneEventData, SceneOpenURLContextsEventData, SceneContinueUserActivityEventData, ScenePerformActionForShortcutItemEventData } from '../application/application-interfaces';
-import type { NativeWindowEventData, WindowBaseEventData, WindowLayoutDirectionChangedEventData, WindowOrientationChangedEventData, WindowSystemAppearanceChangedEventData } from './native-window-interfaces';
+import type { NativeWindowEventData, WindowBaseEventData, WindowClosingEventData, WindowCustomTitleBarOptions, WindowLayoutDirectionChangedEventData, WindowOrientationChangedEventData, WindowRect, WindowSystemAppearanceChangedEventData } from './native-window-interfaces';
 
 export * from './native-window-interfaces';
 
@@ -314,6 +314,36 @@ export abstract class NativeWindow extends WindowBase {
 	 */
 	layoutDirection(): CoreTypes.LayoutDirectionType | null;
 
+	/** Whether this desktop window is currently maximized (Windows). */
+	readonly isMaximized?: boolean;
+
+	/** Whether this desktop window is currently minimized (Windows). */
+	readonly isMinimized?: boolean;
+
+	/** Minimizes this desktop window (Windows). */
+	minimize?(): void;
+
+	/** Maximizes this desktop window (Windows). */
+	maximize?(): void;
+
+	/** Restores this desktop window from minimized or maximized state (Windows). */
+	restore?(): void;
+
+	/** Sets minimum window dimensions in DIPs, or `null` to clear a bound (Windows). */
+	setMinSize?(width: number | null, height: number | null): void;
+
+	/** Sets maximum window dimensions in DIPs, or `null` to clear a bound (Windows). */
+	setMaxSize?(width: number | null, height: number | null): void;
+
+	/** Enables or disables extending window content into the title bar (Windows). */
+	setCustomTitleBar?(enabled: boolean, options?: WindowCustomTitleBarOptions): boolean;
+
+	/** Configures title bar drag, passthrough, and Snap Layout maximize regions in DIPs (Windows). */
+	setDragRegions?(dragRects: WindowRect[], passthroughRects?: WindowRect[], maximizeRects?: WindowRect[]): boolean;
+
+	/** Sets the taskbar and title bar icon from a `.ico` file path (Windows). */
+	setIcon?(iconPath: string): boolean;
+
 	/**
 	 * Raised when the root view content of this window is set or changed.
 	 *
@@ -334,6 +364,7 @@ export abstract class NativeWindow extends WindowBase {
 	on(event: 'foreground', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'attached', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'detached', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
+	on(event: 'closing', callback: (data: WindowClosingEventData) => void, thisArg?: any): void;
 	on(event: 'close', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'displayed', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	on(event: 'orientationChanged', callback: (data: WindowOrientationChangedEventData) => void, thisArg?: any): void;
@@ -368,6 +399,7 @@ export abstract class NativeWindow extends WindowBase {
 	once(event: 'foreground', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	once(event: 'attached', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	once(event: 'detached', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
+	once(event: 'closing', callback: (data: WindowClosingEventData) => void, thisArg?: any): void;
 	once(event: 'close', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	once(event: 'displayed', callback: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	once(event: 'orientationChanged', callback: (data: WindowOrientationChangedEventData) => void, thisArg?: any): void;
@@ -402,6 +434,7 @@ export abstract class NativeWindow extends WindowBase {
 	off(event: 'foreground', callback?: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	off(event: 'attached', callback?: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	off(event: 'detached', callback?: (data: NativeWindowEventData) => void, thisArg?: any): void;
+	off(event: 'closing', callback?: (data: WindowClosingEventData) => void, thisArg?: any): void;
 	off(event: 'close', callback?: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	off(event: 'displayed', callback?: (data: NativeWindowEventData) => void, thisArg?: any): void;
 	off(event: 'orientationChanged', callback?: (data: WindowOrientationChangedEventData) => void, thisArg?: any): void;

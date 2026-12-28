@@ -5,7 +5,7 @@ import type { View } from '../ui/core/view';
 import type { ApplicationEventData } from './application-interfaces';
 import { setRootView } from './helpers-common';
 import { CoreTypes } from '../core-types';
-import { applyDefaultWindowTitle, findCurrentWindow, getCurrentWindow, getWindowLayoutDirection, getWindowOrientation, getWindowSystemAppearance, setPrimaryWindow } from './window-helper.windows';
+import { applyDefaultWindowTitle, findCurrentWindow, getCurrentWindow, getWindowLayoutDirection, getWindowOrientation, getWindowSystemAppearance, setPrimaryWindow, watchSystemAppearance } from './window-helper.windows';
 import { windows } from '../ui/styling/font';
 import { resolveModuleName, ModuleNameResolver } from '../module-name-resolver';
 import { _setResolver } from '../module-name-resolver/helpers';
@@ -13,6 +13,7 @@ import { Screen, Device } from '../platform';
 import type { NativeWindow, NativeWindowEventData, WindowOpenOptions } from '../native-window';
 import { NativeWindowEvents } from '../native-window/native-window-interfaces';
 import { WindowsNativeWindow, type WindowsWindowLifecycle } from '../native-window/native-window.windows';
+import { dispatchToMainThread } from '../utils/mainthread-helper.windows';
 
 enum AppEventKind {
 	Activated = 1,
@@ -52,6 +53,7 @@ export class WindowsApplication extends ApplicationCommon {
 	private _exitNotified = false;
 	private _hostCanExit = false;
 	private _hostShutdownRequested = false;
+	private _disposeSystemAppearanceWatch: (() => void) | null = null;
 
 	private readonly _windowLifecycle: WindowsWindowLifecycle = {
 		activated: (window, active) => this._setWindowActive(window, active),
@@ -231,14 +233,14 @@ export class WindowsApplication extends ApplicationCommon {
 		if (this._hostShutdownRequested) {
 			return;
 		}
-		this._hostShutdownRequested = true;
 		const appHost = safeGet(() => (globalThis as { NativeScriptHost?: { AppHost?: WindowsAppHost } }).NativeScriptHost?.AppHost);
-		const nativeApp = safeGet(() => Microsoft.UI.Xaml.Application.Current as unknown as WindowsNativeApplication | undefined);
-
 		const hostExitSupported = safeGet(() => appHost?.ExitSupported);
 		if (hostExitSupported === false) {
 			return;
 		}
+		this._hostShutdownRequested = true;
+		this._detachSystemAppearanceWatch();
+		const nativeApp = safeGet(() => Microsoft.UI.Xaml.Application.Current as unknown as WindowsNativeApplication | undefined);
 
 		// Prefer the host's explicit shutdown facade so process exit does not depend on
 		// WinUI's Application.Exit() (which is a no-op with zero activated windows).
@@ -338,6 +340,7 @@ export class WindowsApplication extends ApplicationCommon {
 		(globalThis as any).__nsOnAppEvent = (kind: number, message: string | undefined) => {
 			switch (kind) {
 				case AppEventKind.Exit:
+					this._detachSystemAppearanceWatch();
 					this.notifyExit();
 					break;
 				case AppEventKind.ExitSupported:
@@ -349,17 +352,38 @@ export class WindowsApplication extends ApplicationCommon {
 			}
 		};
 
-		try {
-			const ui = new Windows.UI.ViewManagement.UISettings();
-			if (ui && ui.ColorValuesChanged !== undefined) {
-				ui.ColorValuesChanged = () => {
-					// Reading the appearance raises a change when it moved.
-					for (const nativeWindow of this._getWindows()) {
-						nativeWindow.systemAppearance();
-					}
-				};
+		this._attachSystemAppearanceWatch();
+	}
+
+	private _attachSystemAppearanceWatch(): void {
+		if (this._disposeSystemAppearanceWatch) {
+			return;
+		}
+		this._disposeSystemAppearanceWatch = watchSystemAppearance(() => {
+			if (this._hostShutdownRequested) {
+				return;
 			}
-		} catch (_e) {}
+			// UISettings.ColorValuesChanged fires on a background thread in WinUI 3.
+			// Never touch XAML or JS view state off the UI thread when the dispatcher is unavailable.
+			if (typeof (globalThis as any).__nsRunOnUIThread !== 'function') {
+				return;
+			}
+			dispatchToMainThread(() => {
+				if (this._hostShutdownRequested) {
+					return;
+				}
+				// Reading the appearance raises a change when it moved.
+				for (const nativeWindow of this._getWindows()) {
+					nativeWindow.systemAppearance();
+				}
+			});
+		});
+	}
+
+	private _detachSystemAppearanceWatch(): void {
+		const dispose = this._disposeSystemAppearanceWatch;
+		this._disposeSystemAppearanceWatch = null;
+		dispose?.();
 	}
 
 	// Desktop windows resize continuously, so @media re-evaluates on every resize.

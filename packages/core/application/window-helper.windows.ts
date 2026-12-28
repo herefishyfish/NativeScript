@@ -143,7 +143,7 @@ const TITLE_BAR_COLORS = {
  * The system title bar stays light whatever the app's appearance. Windows App SDK 1.7+ themes it
  * with PreferredTheme; earlier versions take the system's light or dark caption colors.
  */
-export function setWindowTitleBarAppearance(window: Microsoft.UI.Xaml.Window, appearance: 'dark' | 'light'): boolean {
+export function setWindowTitleBarAppearance(window: Microsoft.UI.Xaml.Window, appearance: 'dark' | 'light', options?: { preserveButtonColors?: boolean }): boolean {
 	const bar = (window as any)?.AppWindow?.TitleBar;
 	if (!bar) {
 		return false;
@@ -157,52 +157,170 @@ export function setWindowTitleBarAppearance(window: Microsoft.UI.Xaml.Window, ap
 	} catch (_e) {}
 	try {
 		const colors = TITLE_BAR_COLORS[appearance];
-		bar.BackgroundColor = colors.background;
+		const isExtended = Boolean(bar.ExtendsContentIntoTitleBar);
+		if (!isExtended) {
+			bar.BackgroundColor = colors.background;
+			bar.InactiveBackgroundColor = colors.background;
+			bar.ButtonBackgroundColor = colors.background;
+			bar.ButtonInactiveBackgroundColor = colors.background;
+		}
 		bar.ForegroundColor = colors.foreground;
-		bar.InactiveBackgroundColor = colors.background;
 		bar.InactiveForegroundColor = colors.inactiveForeground;
-		bar.ButtonBackgroundColor = colors.background;
-		bar.ButtonForegroundColor = colors.foreground;
-		bar.ButtonInactiveBackgroundColor = colors.background;
-		bar.ButtonInactiveForegroundColor = colors.inactiveForeground;
-		bar.ButtonHoverBackgroundColor = colors.hoverBackground;
-		bar.ButtonHoverForegroundColor = colors.foreground;
-		bar.ButtonPressedBackgroundColor = colors.pressedBackground;
-		bar.ButtonPressedForegroundColor = colors.foreground;
+		if (!options?.preserveButtonColors) {
+			bar.ButtonForegroundColor = colors.foreground;
+			bar.ButtonInactiveForegroundColor = colors.inactiveForeground;
+			bar.ButtonHoverBackgroundColor = colors.hoverBackground;
+			bar.ButtonHoverForegroundColor = colors.foreground;
+			bar.ButtonPressedBackgroundColor = colors.pressedBackground;
+			bar.ButtonPressedForegroundColor = colors.foreground;
+		}
 		return true;
 	} catch (_e) {
 		return false;
 	}
 }
 
+let _uiSettings: Windows.UI.ViewManagement.UISettings | null = null;
+let _uiColorHandler: unknown = null;
+let _uiColorWatching = false;
+const _appearanceListeners = new Set<() => void>();
+
+function ensureUISettings(): Windows.UI.ViewManagement.UISettings | null {
+	const UISettings = Windows?.UI?.ViewManagement?.UISettings;
+	if (!UISettings) {
+		return null;
+	}
+	if (_uiSettings && _uiSettings instanceof UISettings) {
+		return _uiSettings;
+	}
+	_uiSettings = null;
+	_uiColorHandler = null;
+	_uiColorWatching = false;
+	try {
+		_uiSettings = new UISettings();
+		return _uiSettings;
+	} catch {
+		_uiSettings = null;
+		return null;
+	}
+}
+
 /**
- * The window content's theme, falling back to app and system settings.
+ * Watches Windows OS `UISettings.ColorValuesChanged` using a single retained instance.
+ * Returns a disposer that detaches the native delegate once no listeners remain.
+ */
+export function watchSystemAppearance(onChange: () => void): () => void {
+	const ui = ensureUISettings();
+	if (!ui || ui.ColorValuesChanged === undefined) {
+		return () => {};
+	}
+
+	if (!_uiColorWatching) {
+		const dispatch = () => {
+			for (const listener of Array.from(_appearanceListeners)) {
+				listener();
+			}
+		};
+		const handler = typeof (globalThis as any).NSWinRT?.asDelegate === 'function' ? NSWinRT.asDelegate(dispatch) : dispatch;
+		try {
+			ui.ColorValuesChanged = handler as never;
+		} catch {
+			_uiColorHandler = null;
+			_uiColorWatching = false;
+			return () => {};
+		}
+		_uiColorHandler = handler;
+		_uiColorWatching = true;
+	}
+
+	_appearanceListeners.add(onChange);
+
+	let disposed = false;
+	return () => {
+		if (disposed) {
+			return;
+		}
+		disposed = true;
+		_appearanceListeners.delete(onChange);
+		if (_appearanceListeners.size === 0) {
+			if (_uiSettings && _uiColorWatching) {
+				try {
+					_uiSettings.ColorValuesChanged = null as never;
+				} catch {}
+			}
+			_uiSettings = null;
+			_uiColorHandler = null;
+			_uiColorWatching = false;
+		}
+	};
+}
+
+function getUISettingsAppearance(): 'dark' | 'light' | null {
+	try {
+		const UIColorType = Windows?.UI?.ViewManagement?.UIColorType;
+		if (UIColorType?.Foreground === undefined) {
+			return null;
+		}
+		const ui = ensureUISettings();
+		if (!ui) {
+			return null;
+		}
+		const foreground = ui.GetColorValue(UIColorType.Foreground);
+		if (!foreground || typeof foreground.R !== 'number') {
+			return null;
+		}
+		// In dark mode Windows uses a light (near-white) foreground color.
+		return foreground.R > 128 ? 'dark' : 'light';
+	} catch (_e) {
+		return null;
+	}
+}
+
+function elementThemeToAppearance(theme: unknown, ElementTheme: any): 'dark' | 'light' | null {
+	if (typeof theme !== 'number' || !ElementTheme) {
+		return null;
+	}
+	if (theme === ElementTheme.Dark) return 'dark';
+	if (theme === ElementTheme.Light) return 'light';
+	return null;
+}
+
+/**
+ * The window content's theme, falling back to live OS settings and app defaults.
  */
 export function getWindowSystemAppearance(window: Microsoft.UI.Xaml.Window | null): 'dark' | 'light' | null {
 	try {
 		const content: any = (window as unknown as WindowLike)?.Content;
-
-		const actualTheme = content?.ActualTheme;
 		const ElementTheme = Microsoft.UI.Xaml.ElementTheme;
-		if (typeof actualTheme === 'number' && ElementTheme) {
-			if (actualTheme === ElementTheme.Dark) return 'dark';
-			if (actualTheme === ElementTheme.Light) return 'light';
+
+		// Explicit per-window theme override takes precedence over OS settings.
+		const requested = elementThemeToAppearance(content?.RequestedTheme, ElementTheme);
+		if (requested) {
+			return requested;
+		}
+
+		// Explicit app-level theme config takes precedence over OS settings.
+		const configuredTheme = (appConfig as any)?.windows?.theme;
+		if (configuredTheme === 'dark' || configuredTheme === 'light') {
+			return configuredTheme;
+		}
+
+		// Live OS appearance via UISettings updates when Windows switches light/dark mode,
+		// unlike Application.Current.RequestedTheme which is fixed at app startup.
+		const osAppearance = getUISettingsAppearance();
+		if (osAppearance) {
+			return osAppearance;
+		}
+
+		const actual = elementThemeToAppearance(content?.ActualTheme, ElementTheme);
+		if (actual) {
+			return actual;
 		}
 
 		const appTheme = Microsoft.UI.Xaml.Application.Current.RequestedTheme;
 		const ApplicationTheme = Microsoft.UI.Xaml.ApplicationTheme;
 		if (appTheme === ApplicationTheme.Dark) return 'dark';
 		if (appTheme === ApplicationTheme.Light) return 'light';
-
-		const UISettings = Windows.UI.ViewManagement.UISettings;
-		const ui = new UISettings();
-		const foreground = ui.GetColorValue(Windows.UI.ViewManagement.UIColorType.Foreground);
-		if (!foreground) {
-			return null;
-		}
-
-		// In dark mode Windows uses a light (near-white) foreground color
-		return foreground.R > 128 ? 'dark' : 'light';
 	} catch (e) {}
 
 	return null;
