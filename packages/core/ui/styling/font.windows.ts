@@ -1,5 +1,7 @@
 import { Font as FontBase, parseFontFamily, genericFontFamilies, FontWeight, FontVariationSettings } from './font-common';
 import type { FontStyleType, FontWeightType, FontVariationSettingsType } from './font-interfaces';
+import { knownFolders } from '../../file-system';
+import { toStoragePath } from '../../file-system/file-system-access.windows';
 
 export * from './font-common';
 
@@ -29,6 +31,19 @@ function _registerFont(key: string, uri: string, score: number): void {
     }
 }
 
+function getFontsDirectory(): string | null {
+    try {
+        const appPath = knownFolders.currentApp()?.path;
+        if (appPath) {
+            const normalized = toStoragePath(appPath);
+            if (normalized) {
+                return normalized.endsWith('\\') ? `${normalized}fonts` : `${normalized}\\fonts`;
+            }
+        }
+    } catch (_e) {}
+    return null;
+}
+
 // Scans the app package's app/fonts/ directory once, synchronously, via the C++ FontHelper
 // (DirectWrite font-set enumeration). XAML FontFamily URIs need the font's REAL family name
 // after '#' (Muli-Regular.ttf must be referenced as ...Muli-Regular.ttf#Muli), so each font
@@ -38,10 +53,11 @@ function _registerFont(key: string, uri: string, score: number): void {
 //   typographic family → uri#typoFamily   (e.g. "Muli"; groups all weights)
 function ensureFontsScan(): void {
     if (_scanStarted) return;
+    const fontsDir = getFontsDirectory();
+    if (!fontsDir) return;
     _scanStarted = true;
     try {
-        const root = Windows.ApplicationModel.Package.Current.InstalledLocation.Path;
-        const listing = NativeScript.Widgets.FontHelper.ScanFontsDirectory(root + '\\app\\fonts');
+        const listing = NativeScript.Widgets.FontHelper.ScanFontsDirectory(fontsDir);
         const norm = (s: string) => s.toLowerCase().replace(/[\s_-]/g, '');
         for (const line of String(listing || '').split('\n')) {
             if (!line) continue;

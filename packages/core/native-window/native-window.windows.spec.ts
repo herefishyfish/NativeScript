@@ -301,15 +301,23 @@ describe('WindowsNativeWindow', () => {
 			expect(xamlWindow.state.closeCalls).toBe(1);
 		});
 
-		it('refuses to close the primary Window', () => {
+		it('closes the primary Window on desktop', () => {
 			const xamlWindow = createXamlWindow();
 			const window = new WindowsNativeWindow(asXamlWindow(xamlWindow), undefined, true);
-			const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+			window.close();
+
+			expect(xamlWindow.state.closeCalls).toBe(1);
+		});
+
+		it('ignores close after the native surface is gone', () => {
+			const xamlWindow = createXamlWindow();
+			const window = new WindowsNativeWindow(asXamlWindow(xamlWindow), undefined, true);
+			window._surfaceGone = true;
 
 			window.close();
 
 			expect(xamlWindow.state.closeCalls).toBe(0);
-			log.mockRestore();
 		});
 	});
 
