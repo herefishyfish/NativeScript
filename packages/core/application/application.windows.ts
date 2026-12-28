@@ -25,6 +25,23 @@ enum AppEventKind {
 	ExitSupported = 7,
 }
 
+interface WindowsAppHost {
+	readonly ExitSupported?: boolean;
+	RequestShutdown?: () => void;
+}
+
+interface WindowsNativeApplication extends WindowsAppHost {
+	Exit?: () => void;
+}
+
+function safeGet<T>(getter: () => T): T | undefined {
+	try {
+		return getter();
+	} catch {
+		return undefined;
+	}
+}
+
 export class WindowsApplication extends ApplicationCommon {
 	private _rootView: View;
 	private _mirroredWindow: NativeWindow | null = null;
@@ -34,6 +51,7 @@ export class WindowsApplication extends ApplicationCommon {
 	private _backgroundTimer: ReturnType<typeof setTimeout> | null = null;
 	private _exitNotified = false;
 	private _hostCanExit = false;
+	private _hostShutdownRequested = false;
 
 	private readonly _windowLifecycle: WindowsWindowLifecycle = {
 		activated: (window, active) => this._setWindowActive(window, active),
@@ -183,24 +201,70 @@ export class WindowsApplication extends ApplicationCommon {
 		this._setWindowActive(nativeWindow, false);
 		this._setWindowVisible(nativeWindow, false);
 
-		nativeWindow._notifyEvent(NativeWindowEvents.close);
-		this._unregisterWindow(nativeWindow);
+		try {
+			nativeWindow._notifyEvent(NativeWindowEvents.close);
+		} finally {
+			try {
+				this._unregisterWindow(nativeWindow);
+			} finally {
+				// No window was promoted to primary.
+				if (this._mirroredWindow === nativeWindow) {
+					this._mirroredWindow = null;
+					this._rootView = null;
+					setRootView(undefined);
+				}
 
-		// No window was promoted to primary.
-		if (this._mirroredWindow === nativeWindow) {
-			this._mirroredWindow = null;
-			this._rootView = null;
-			setRootView(undefined);
+				if (this._getWindows().length === 0) {
+					// No window can take activation now, so background before exit.
+					try {
+						this.settleBackground();
+						this.notifyExit();
+					} finally {
+						this._requestHostShutdown();
+					}
+				}
+			}
+		}
+	}
+
+	private _requestHostShutdown(): void {
+		if (this._hostShutdownRequested) {
+			return;
+		}
+		this._hostShutdownRequested = true;
+		const appHost = safeGet(() => (globalThis as { NativeScriptHost?: { AppHost?: WindowsAppHost } }).NativeScriptHost?.AppHost);
+		const nativeApp = safeGet(() => Microsoft.UI.Xaml.Application.Current as unknown as WindowsNativeApplication | undefined);
+
+		const hostExitSupported = safeGet(() => appHost?.ExitSupported);
+		if (hostExitSupported === false) {
+			return;
 		}
 
-		if (this._getWindows().length === 0) {
-			// No window can take activation now, so background before exit.
-			this.settleBackground();
-			this.notifyExit();
+		// Prefer the host's explicit shutdown facade so process exit does not depend on
+		// WinUI's Application.Exit() (which is a no-op with zero activated windows).
+		const requestShutdown = safeGet(() => (typeof appHost?.RequestShutdown === 'function' ? () => appHost.RequestShutdown!() : undefined)) ?? safeGet(() => (typeof nativeApp?.RequestShutdown === 'function' ? () => nativeApp.RequestShutdown!() : undefined));
 
-			// The hidden host window keeps WinUI alive; older hosts crash on Exit().
-			if (this._hostCanExit) {
-				Microsoft.UI.Xaml.Application.Current.Exit();
+		if (requestShutdown) {
+			try {
+				requestShutdown();
+			} catch (e) {
+				if (__DEV__) {
+					console.warn('[app-windows] RequestShutdown failed:', e);
+				}
+			}
+			return;
+		}
+
+		// The hidden host window keeps WinUI alive; older hosts crash on Exit().
+		const canExit = this._hostCanExit || hostExitSupported === true || (hostExitSupported === undefined && Boolean(safeGet(() => nativeApp?.ExitSupported)));
+
+		if (canExit) {
+			try {
+				nativeApp?.Exit?.();
+			} catch (e) {
+				if (__DEV__) {
+					console.warn('[app-windows] Application.Exit failed:', e);
+				}
 			}
 		}
 	}

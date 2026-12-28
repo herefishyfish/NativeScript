@@ -2,7 +2,7 @@ function getPathSep(): string {
 	return '\\';
 }
 
-function getFileName(path: string): string {
+export function getFileName(path: string): string {
 	const sep = path.lastIndexOf('\\') !== -1 ? '\\' : '/';
 	return path.substring(path.lastIndexOf(sep) + 1);
 }
@@ -13,12 +13,15 @@ function getExtension(name: string): string {
 }
 
 // StorageFile/StorageFolder want backslashes and no trailing separator (except on a drive root).
-function toStoragePath(path: string): string {
+export function toStoragePath(path: string): string {
 	const p = path.replace(/\//g, '\\');
-	return p.length > 3 && p.endsWith('\\') ? p.slice(0, -1) : p;
+	if (/^[a-zA-Z]:\\+$/.test(p)) {
+		return p.substring(0, 3);
+	}
+	return p.replace(/\\+$/, '');
 }
 
-function getParentPath(path: string): string {
+export function getParentPath(path: string): string {
 	const p = toStoragePath(path);
 	const i = p.lastIndexOf('\\');
 	if (i < 0) {
@@ -38,19 +41,23 @@ const enum AsyncStatus {
 	Error = 3,
 }
 
-function winrtError(code: any): Error {
+function winrtError(code: any): Error & { hresult?: number } {
 	if (code instanceof Error) {
 		return code;
 	}
 	const hr = typeof code === 'number' ? code : Number(code?.Value);
-	return new Error(Number.isNaN(hr) ? 'WinRT async operation failed' : `WinRT async operation failed (HRESULT 0x${(hr >>> 0).toString(16).padStart(8, '0')})`);
+	const err: Error & { hresult?: number } = new Error(Number.isNaN(hr) ? 'WinRT async operation failed' : `WinRT async operation failed (HRESULT 0x${(hr >>> 0).toString(16).padStart(8, '0')})`);
+	if (!Number.isNaN(hr)) {
+		err.hresult = hr >>> 0;
+	}
+	return err;
 }
 
 // Blocks until a WinRT IAsyncOperation/IAsyncAction settles and returns its result. A failed
 // operation throws its HRESULT; GetResults is only called on success. Polls Status instead of
 // NSWinRT.wait, which pumps messages and would re-enter JS mid-call: storage operations
 // complete on the thread pool.
-function awaitSync<T = any>(op: any): T {
+export function awaitSync<T = any>(op: any): T {
 	const deadline = Date.now() + SYNC_TIMEOUT_MS;
 	while (Number(op.Status) === AsyncStatus.Started && Date.now() < deadline) {
 		// spin
@@ -63,8 +70,30 @@ function awaitSync<T = any>(op: any): T {
 		case AsyncStatus.Error:
 			throw winrtError(op.ErrorCode);
 		default:
+			try {
+				op.Cancel?.();
+			} catch {
+				// Best-effort cancel so timed-out operations don't race subsequent writes.
+			}
 			throw new Error(`WinRT async operation did not complete within ${SYNC_TIMEOUT_MS}ms`);
 	}
+}
+
+export function getUnpackagedLocalFolderPath(): string {
+	try {
+		const exe = Windows.System.Diagnostics.ProcessDiagnosticInfo.GetForCurrentProcess().ExecutableFileName;
+		const localAppData = Windows.Storage.UserDataPaths.GetDefault().LocalAppData;
+		if (localAppData && exe) {
+			const base = toStoragePath(localAppData);
+			const appName = exe.replace(/\.exe$/i, '');
+			if (base && appName) {
+				return base.endsWith('\\') ? `${base}${appName}` : `${base}\\${appName}`;
+			}
+		}
+	} catch {
+		// Ignore when WinRT process/user data APIs are unavailable.
+	}
+	return '';
 }
 
 function awaitAsync<T = any>(op: any): Promise<T> {
@@ -461,12 +490,7 @@ export class FileSystemAccess {
 		try {
 			return Windows.Storage.ApplicationData.Current.LocalFolder.Path;
 		} catch {
-			try {
-				const exe = Windows.System.Diagnostics.ProcessDiagnosticInfo.GetForCurrentProcess().ExecutableFileName;
-				return `${Windows.Storage.UserDataPaths.GetDefault().LocalAppData}\\${exe.replace(/\.exe$/i, '')}`;
-			} catch {
-				return '';
-			}
+			return getUnpackagedLocalFolderPath();
 		}
 	}
 
@@ -504,7 +528,15 @@ export class FileSystemAccess {
 		try {
 			return Windows.ApplicationModel.Package.Current.InstalledLocation.Path;
 		} catch {
-			return this.getCurrentAppPath();
+			const appPath = this.getCurrentAppPath();
+			if (!appPath) {
+				return '';
+			}
+			const normalized = toStoragePath(appPath);
+			if (getFileName(normalized).toLowerCase() === 'app') {
+				return getParentPath(normalized) || normalized;
+			}
+			return normalized;
 		}
 	}
 

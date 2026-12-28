@@ -234,8 +234,7 @@ export class WindowsNativeWindow extends NativeWindow {
 	 * Close this window.
 	 */
 	close(): void {
-		if (this.isPrimary) {
-			console.log('NativeWindow: Cannot close the primary window.');
+		if (this._surfaceGone) {
 			return;
 		}
 
