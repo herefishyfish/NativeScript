@@ -10,11 +10,15 @@ type WindowLike = {
 	Title?: string;
 };
 
+type XamlRootLike = {
+	Size?: { Width?: number; Height?: number } | null;
+	RasterizationScale?: number | null;
+	Changed?: unknown;
+	ContentIslandEnvironment?: { AppWindowId?: unknown } | null;
+};
+
 type FrameworkElementLike = Microsoft.UI.Xaml.FrameworkElement & {
-	XamlRoot?: {
-		Size?: { Width?: number; Height?: number } | null;
-		RasterizationScale?: number | null;
-	} | null;
+	XamlRoot?: XamlRootLike | null;
 };
 
 function getPositiveNumber(value: unknown): number | null {
@@ -72,7 +76,7 @@ export function setPrimaryWindow(window: Microsoft.UI.Xaml.Window | null): void 
 		return;
 	}
 	_primaryWindow = target;
-	resetScaleWatch();
+	invalidateWindowScaleCache();
 }
 
 /**
@@ -82,7 +86,7 @@ export function releaseWindow(window: Microsoft.UI.Xaml.Window): void {
 	const target = window as unknown as WindowLike;
 	if (_primaryWindow === target) {
 		_primaryWindow = null;
-		resetScaleWatch();
+		invalidateWindowScaleCache();
 	}
 	if (_ownedWindow === target) {
 		_ownedWindow = null;
@@ -155,7 +159,12 @@ export function setWindowTitleBarAppearance(window: Microsoft.UI.Xaml.Window, ap
 			return true;
 		}
 	} catch (_e) {}
+	// Custom extended titlebars rely on transparent caption backgrounds; do not overwrite them
+	// with opaque light/dark fallback colors on Windows App SDK < 1.7.
 	try {
+		if (bar.ExtendsContentIntoTitleBar) {
+			return false;
+		}
 		const colors = TITLE_BAR_COLORS[appearance];
 		bar.BackgroundColor = colors.background;
 		bar.ForegroundColor = colors.foreground;
@@ -226,62 +235,108 @@ export function getWindowOrientation(window: Microsoft.UI.Xaml.Window | null): '
 	return bounds.Width >= bounds.Height ? 'landscape' : 'portrait';
 }
 
-let _cachedScale: number | null = null;
-let _scaleWatchWired = false;
-// Stops a previous window's XamlRoot.Changed from writing the cache.
-let _scaleWatchGeneration = 0;
-
-function resetScaleWatch(): void {
-	_cachedScale = null;
-	_scaleWatchWired = false;
-	_scaleWatchGeneration++;
+interface XamlRootWatchEntry {
+	delegate: unknown;
+	sizeListeners: Set<(size: { Width: number; Height: number }) => void>;
 }
+
+const _xamlRootWatches = new WeakMap<object, XamlRootWatchEntry>();
+let _scaleCache = new WeakMap<object, number>();
 
 export function invalidateWindowScaleCache(): void {
-	_cachedScale = null;
+	_scaleCache = new WeakMap<object, number>();
 }
 
-function _ensureScaleWatch(xamlRoot: any): boolean {
-	if (_scaleWatchWired) {
-		return true;
+function _ensureXamlRootWatch(xamlRoot: XamlRootLike | null | undefined): XamlRootWatchEntry | null {
+	if (!xamlRoot || typeof xamlRoot !== 'object') {
+		return null;
 	}
-	const generation = _scaleWatchGeneration;
+	const existing = _xamlRootWatches.get(xamlRoot);
+	if (existing) {
+		return existing;
+	}
+	const entry: XamlRootWatchEntry = {
+		delegate: null,
+		sizeListeners: new Set(),
+	};
 	try {
-		const del = NSWinRT.asDelegate('Windows.Foundation.TypedEventHandler`2<Microsoft.UI.Xaml.XamlRoot,Microsoft.UI.Xaml.XamlRootChangedEventArgs>', (sender: { RasterizationScale?: number | null }) => {
-			if (generation !== _scaleWatchGeneration) {
-				return;
+		const del = NSWinRT.asDelegate(
+			'Windows.Foundation.TypedEventHandler`2<Microsoft.UI.Xaml.XamlRoot,Microsoft.UI.Xaml.XamlRootChangedEventArgs>',
+			(sender: XamlRootLike) => {
+				const s = getPositiveNumber(sender?.RasterizationScale);
+				if (s !== null) {
+					_scaleCache.set(xamlRoot, s);
+				} else {
+					_scaleCache.delete(xamlRoot);
+				}
+				const bounds = getBoundsFromSize(sender?.Size);
+				if (bounds && entry.sizeListeners.size > 0) {
+					for (const listener of Array.from(entry.sizeListeners)) {
+						try {
+							listener(bounds);
+						} catch (_e) {}
+					}
+				}
 			}
-			const s = sender?.RasterizationScale;
-			_cachedScale = typeof s === 'number' && Number.isFinite(s) && s > 0 ? s : null;
-		});
-		(xamlRoot as { Changed?: unknown }).Changed = del;
-		_scaleWatchWired = true;
-		return true;
+		);
+		entry.delegate = del;
+		xamlRoot.Changed = del;
+		_xamlRootWatches.set(xamlRoot, entry);
+		return entry;
 	} catch (_e) {
-		return false;
+		return null;
 	}
+}
+
+/**
+ * @internal - subscribes to size changes on a specific XamlRoot without clobbering Window.SizeChanged.
+ */
+export function onXamlRootSizeChanged(xamlRoot: XamlRootLike | null | undefined, listener: (size: { Width: number; Height: number }) => void): () => void {
+	const entry = _ensureXamlRootWatch(xamlRoot);
+	if (!entry) {
+		return () => {};
+	}
+	entry.sizeListeners.add(listener);
+	return () => {
+		entry.sizeListeners.delete(listener);
+	};
 }
 
 /**
  * @internal - re-reads the scale after the primary content changes.
  */
 export function onPrimaryWindowContentChanged(): void {
-	resetScaleWatch();
+	invalidateWindowScaleCache();
+}
+
+export function getWindowScaleForXamlRoot(xamlRoot: XamlRootLike | null | undefined): number {
+	if (!xamlRoot || typeof xamlRoot !== 'object') {
+		return 1;
+	}
+	const cached = _scaleCache.get(xamlRoot);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const scale = getPositiveNumber(xamlRoot.RasterizationScale);
+	if (scale !== null) {
+		if (_ensureXamlRootWatch(xamlRoot)) {
+			_scaleCache.set(xamlRoot, scale);
+		}
+		return scale;
+	}
+	return 1;
 }
 
 export function getCurrentWindowScale(preferredElement?: FrameworkElementLike | null): number {
-	if (_cachedScale !== null) {
-		return _cachedScale;
+	const preferredRoot = preferredElement?.XamlRoot;
+	if (preferredRoot) {
+		return getWindowScaleForXamlRoot(preferredRoot);
 	}
 	const window = resolveCurrentWindow();
-	const content = ((window?.Content as FrameworkElementLike | null | undefined) ?? preferredElement) as FrameworkElementLike | null;
+	const content = window?.Content as FrameworkElementLike | null | undefined;
 	const xamlRoot = content?.XamlRoot;
-	const scale = xamlRoot?.RasterizationScale;
-	if (typeof scale === 'number' && Number.isFinite(scale) && scale > 0) {
-		if (xamlRoot && _ensureScaleWatch(xamlRoot)) {
-			_cachedScale = scale;
-		}
-		return scale;
+	if (xamlRoot) {
+		return getWindowScaleForXamlRoot(xamlRoot);
 	}
 	return 1;
 }
@@ -319,7 +374,7 @@ export function getClientOriginOnScreen(xamlRoot: any): { x: number; y: number }
 		const client = appWindow.ClientSize;
 		const border = Math.max(0, (size.Width - client.Width) / 2);
 		const top = Math.max(0, size.Height - client.Height - border);
-		const scale = getCurrentWindowScale();
+		const scale = getWindowScaleForXamlRoot(xamlRoot);
 		return { x: (position.X + border) / scale, y: (position.Y + top) / scale };
 	} catch (_e) {
 		return null;

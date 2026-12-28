@@ -2,6 +2,7 @@ export * from './dialogs-common';
 
 import { type PromptResult, type LoginResult, type ActionOptions, DialogStrings, isDialogOptions, PromptOptions, inputType, capitalizationType, parseLoginOptions } from './dialogs-common';
 import { getActiveWindowBounds, getActiveWindowContent } from '../../application/window-helper.windows';
+import { attachOverlayBehaviors } from '../core/view/winrt-events.windows';
 import { Color } from '../../color';
 
 function isString(value: any): value is string {
@@ -38,25 +39,28 @@ function themeBrush(key: string, fallback: Color): Microsoft.UI.Xaml.Media.Brush
 	return new Microsoft.UI.Xaml.Media.SolidColorBrush(fallback.windows);
 }
 
-interface OverlayButtonSpec {
+interface OverlayButtonSpec<T = any> {
 	text: string;
 	isPrimary?: boolean;
 	/** Produces the value the dialog promise resolves with when this button is tapped. */
-	result: () => any;
+	result: () => T;
 }
 
-interface OverlayDialogOptions {
+interface OverlayDialogOptions<T = any> {
 	title?: string;
 	message?: string;
 	/** Extra content elements (text inputs etc.) inserted between the message and the buttons. */
 	extra?: Microsoft.UI.Xaml.UIElement[];
-	buttons: OverlayButtonSpec[];
+	buttons: OverlayButtonSpec<T>[];
 	/** 'row' = right-aligned horizontal footer (alert/confirm/prompt/login); 'stack' = full-width vertical (action). */
 	buttonLayout?: 'row' | 'stack';
+	/** Produces the value resolved when the user presses Escape (omitted = not Escape-cancelable). */
+	onCancel?: () => T;
 }
 
-function showOverlayDialog(opts: OverlayDialogOptions): Promise<any> {
-	return new Promise<any>((resolve, reject) => {
+function showOverlayDialog<T = any>(opts: OverlayDialogOptions<T>): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		let cleanup: (() => void) | null = null;
 		try {
 			const M = Microsoft.UI.Xaml;
 			const content = getActiveWindowContent<Microsoft.UI.Xaml.FrameworkElement>();
@@ -116,15 +120,28 @@ function showOverlayDialog(opts: OverlayDialogOptions): Promise<any> {
 			}
 
 			let settled = false;
+			let disposeBehaviors: (() => void) | null = null;
+			const buttons: any[] = [];
 			const close = () => {
-				popup.IsOpen = false;
-				popup.Child = null;
-				overlay.Children.Clear();
+				if (disposeBehaviors) {
+					try { disposeBehaviors(); } catch (_e) {}
+					disposeBehaviors = null;
+				}
+				for (const btn of buttons) {
+					try { btn.Click = null; } catch (_e) {}
+				}
+				buttons.length = 0;
+				try { popup.IsOpen = false; } catch (_e) {}
+				try { popup.Child = null; } catch (_e) {}
+				try { overlay.Children.Clear(); } catch (_e) {}
+				try { (popup as any).__nsHeldDelegates = null; } catch (_e) {}
 				_activeOverlays.delete(popup);
 			};
-			const settle = (val: any) => {
+			cleanup = close;
+			const settle = (getValue: () => T) => {
 				if (settled) { return; }
 				settled = true;
+				const val = getValue();
 				close();
 				resolve(val);
 			};
@@ -159,8 +176,9 @@ function showOverlayDialog(opts: OverlayDialogOptions): Promise<any> {
 					} catch (_e) {}
 				}
 				// Same RoutedEventHandler shape proven to fire inside a Popup.
-				const handler = NSWinRT.asDelegate('Microsoft.UI.Xaml.RoutedEventHandler', () => settle(b.result()));
+				const handler = NSWinRT.asDelegate('Microsoft.UI.Xaml.RoutedEventHandler', () => settle(b.result));
 				held.push(handler);
+				buttons.push(btn);
 				(btn as any).Click = handler as never;
 				btnKids.Append(btn);
 			}
@@ -173,8 +191,20 @@ function showOverlayDialog(opts: OverlayDialogOptions): Promise<any> {
 			if (xamlRoot && typeof (popup as any).XamlRoot !== 'undefined') {
 				try { (popup as any).XamlRoot = xamlRoot; } catch (_e) {}
 			}
+			const onCancel = opts.onCancel;
+			disposeBehaviors = attachOverlayBehaviors(overlay, {
+				xamlRoot,
+				onResize: (size) => {
+					try {
+						overlay.Width = size.Width;
+						overlay.Height = size.Height;
+					} catch (_e) {}
+				},
+				onEscape: onCancel ? () => settle(onCancel) : undefined,
+			});
 			popup.IsOpen = true;
 		} catch (e) {
+			try { cleanup?.(); } catch (_e) {}
 			reject(e);
 		}
 	});
@@ -237,6 +267,7 @@ export function alert(arg: any): Promise<void> {
 		title: options.title ?? '',
 		message: options.message,
 		buttons: [{ text: options.okButtonText ?? DialogStrings.OK, isPrimary: true, result: () => undefined }],
+		onCancel: options.cancelable === false ? undefined : () => undefined,
 	}).then(() => undefined);
 }
 
@@ -258,7 +289,12 @@ export function confirm(arg: any): Promise<boolean> {
 	buttons.push({ text: options.cancelButtonText ?? DialogStrings.CANCEL, result: () => false });
 	buttons.push({ text: options.okButtonText ?? DialogStrings.OK, isPrimary: true, result: () => true });
 
-	return showOverlayDialog({ title: options.title ?? '', message: options.message, buttons });
+	return showOverlayDialog({
+		title: options.title ?? '',
+		message: options.message,
+		buttons,
+		onCancel: options.cancelable === false ? undefined : () => false,
+	});
 }
 
 export function prompt(...args: any[]): Promise<PromptResult> {
@@ -370,6 +406,7 @@ export function prompt(...args: any[]): Promise<PromptResult> {
 					{ text: options?.cancelButtonText ?? DialogStrings.CANCEL, result: () => ({ result: false, text: '' }) },
 					{ text: options?.okButtonText ?? DialogStrings.OK, isPrimary: true, result: () => ({ result: true, text: readText() }) },
 				],
+				onCancel: options?.cancelable === false ? undefined : () => ({ result: false, text: '' }),
 			}).then(resolve, reject);
 		} catch (e) {
 			reject(e);
@@ -398,6 +435,7 @@ export function login(...args: any[]): Promise<LoginResult> {
 					{ text: options.cancelButtonText ?? DialogStrings.CANCEL, result: () => ({ result: false, userName: '', password: '' }) },
 					{ text: options.okButtonText ?? DialogStrings.OK, isPrimary: true, result: () => ({ result: true, userName: (userNameBox as any).Text, password: (passwordBox as any).Password }) },
 				],
+				onCancel: options.cancelable === false ? undefined : () => ({ result: false, userName: '', password: '' }),
 			}).then(resolve, reject);
 		} catch (e) {
 			reject(e);
@@ -444,6 +482,7 @@ export function action(...args: any[]): Promise<string> {
 				message: options.message,
 				buttons,
 				buttonLayout: 'stack', // full-width vertical list, like an action sheet
+				onCancel: options.cancelable === false ? undefined : () => options.cancelButtonText ?? '',
 			}).then(resolve, reject);
 		} catch (e) {
 			reject(e);

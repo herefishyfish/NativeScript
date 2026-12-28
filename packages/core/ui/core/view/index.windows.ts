@@ -16,6 +16,7 @@ import { BoxShadow } from '../../styling/box-shadow';
 import { Color } from '../../../color';
 import { hiddenProperty } from '../view-base';
 import { getClientOriginOnScreen, getCurrentWindowBounds, getCurrentWindowContent, getWindowBounds } from '../../../application/window-helper.windows';
+import { attachOverlayBehaviors } from './winrt-events.windows';
 import { ImageSource } from '../../../image-source';
 import { ClipPathFunction } from '../../styling/clip-path-function';
 import { nativeChildIndex, removeNativeChild } from './native-children.windows';
@@ -1475,6 +1476,7 @@ export class View extends ViewCommon {
 		this._lastMarginSig = null;
 		this._lastPaddingSig = null;
 		this._colorAnimBrush = null;
+		this._disposeModalOverlay();
 		super.disposeNativeView();
 	}
 
@@ -1913,6 +1915,8 @@ export class View extends ViewCommon {
 	private _modalPrevNativeWidth: any;
 	private _modalPrevNativeHeight: any;
 	private _modalPopupClosedHandler: any;
+	private _modalOverlayDispose: (() => void) | null = null;
+	private _modalGeneration = 0;
 	private _isModalClosing: boolean;
 
 	protected _showNativeModalView(parent: ViewCommon, options: any) {
@@ -1925,9 +1929,16 @@ export class View extends ViewCommon {
 		const hostWindow = parent.getNativeWindow()?.windows?.window;
 		const getHostBounds = () => (hostWindow ? getWindowBounds(hostWindow, this.nativeViewProtected) : getCurrentWindowBounds(this.nativeViewProtected));
 
+		// Invalidate any in-flight animated hide from a prior modal presentation.
+		this._modalGeneration += 1;
+		this._isModalClosing = false;
+		this._cleanupModalListeners();
+
+		let popup: any = null;
+		let overlay: any = null;
 		try {
-			const popup = new Microsoft.UI.Xaml.Controls.Primitives.Popup();
-			const overlay = new Microsoft.UI.Xaml.Controls.Grid();
+			popup = new Microsoft.UI.Xaml.Controls.Primitives.Popup();
+			overlay = new Microsoft.UI.Xaml.Controls.Grid();
 			overlay.HorizontalAlignment = 3; // Stretch
 			overlay.VerticalAlignment = 3; // Stretch
 			overlay.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Colors.Transparent);
@@ -1943,6 +1954,9 @@ export class View extends ViewCommon {
 			const showAnimated = options && options.animated === undefined ? true : !!options.animated;
 			try { overlay.Opacity = showAnimated ? 0 : 1; } catch (_e) { }
 
+			const isStretch = options && (options.fullscreen || options.stretched);
+			const isCancelable = options && options.cancelable !== undefined ? !!options.cancelable : true;
+
 			try {
 				try {
 					this._modalPrevHorizontalAlignment = this.horizontalAlignment;
@@ -1956,8 +1970,6 @@ export class View extends ViewCommon {
 						this._modalPrevNativeHeight = (this.nativeViewProtected as any).Height;
 					} catch (_e) { }
 				} catch (_e) { }
-
-				const isStretch = options && (options.fullscreen || options.stretched);
 
 				if (isStretch) {
 					this.horizontalAlignment = 'stretch';
@@ -2007,10 +2019,9 @@ export class View extends ViewCommon {
 			} catch (_e) { }
 
 			popup.Child = overlay;
-			popup.IsLightDismissEnabled = options && options.cancelable !== undefined ? !!options.cancelable : true;
+			popup.IsLightDismissEnabled = isCancelable;
 			this._modalPopup = popup;
 			this._modalOverlay = overlay;
-
 
 			// Closed handler forwards light-dismiss to modal close logic.
 			try {
@@ -2024,19 +2035,42 @@ export class View extends ViewCommon {
 				};
 				// Popup.Closed is a plain event, not a routed one, so it can't go through AddHandler.
 				popup.Closed = this._modalPopupClosedHandler as never;
-
 			} catch (_e) { }
 
 			// A Popup with no XamlRoot throws E_UNEXPECTED (0x8000FFFF) on open. Anchor to the XamlRoot
 			// of an element already in the live tree (the modal element isn't attached yet).
+			let xamlRoot: any = null;
 			try {
-				const xamlRoot = (parent as any)?.nativeViewProtected?.XamlRoot
+				xamlRoot = (parent as any)?.nativeViewProtected?.XamlRoot
 					|| ((hostWindow?.Content ?? getCurrentWindowContent()) as any)?.XamlRoot
 					|| (this.nativeViewProtected as any)?.XamlRoot;
 				if (xamlRoot && typeof (popup as any).XamlRoot !== 'undefined') {
 					(popup as any).XamlRoot = xamlRoot;
 				}
 			} catch (_e) { }
+
+			const dismissModal = () => {
+				if (this._isModalClosing) {
+					return;
+				}
+				this._closeModalCallback?.();
+			};
+			this._modalOverlayDispose = attachOverlayBehaviors(overlay, {
+				xamlRoot,
+				onResize: (size) => {
+					try {
+						overlay.Width = size.Width;
+						overlay.Height = size.Height;
+						if (isStretch) {
+							this.width = size.Width;
+							this.height = size.Height;
+							(this.nativeViewProtected as any).Width = size.Width;
+							(this.nativeViewProtected as any).Height = size.Height;
+						}
+					} catch (_e) { }
+				},
+				onEscape: isCancelable ? dismissModal : undefined,
+			});
 
 			popup.IsOpen = true;
 
@@ -2056,6 +2090,22 @@ export class View extends ViewCommon {
 				}
 			} catch (_e) { }
 		} catch (e) {
+			this._cleanupModalListeners();
+			if (popup) {
+				try { popup.Closed = null; } catch (_e) { }
+				try { popup.IsOpen = false; } catch (_e) { }
+				try { popup.Child = null; } catch (_e) { }
+			}
+			if (overlay) {
+				try { overlay.Children.Clear(); } catch (_e) { }
+			}
+			this._modalPopupClosedHandler = null;
+			if (this._modalPopup === popup) {
+				this._modalPopup = null;
+			}
+			if (this._modalOverlay === overlay) {
+				this._modalOverlay = null;
+			}
 			console.error('[View._showNativeModalView] failed to open popup modal:', e);
 		}
 	}
@@ -2066,66 +2116,80 @@ export class View extends ViewCommon {
 			return;
 		}
 		this._isModalClosing = true;
+		const closingGen = this._modalGeneration;
+		const closingPopup = this._modalPopup;
+		const closingOverlay = this._modalOverlay;
 		try {
+			this._cleanupModalListeners();
 			try {
-				if (this._modalPopup && this._modalPopupClosedHandler) {
-					this._modalPopup.Closed = null;
+				if (closingPopup && this._modalPopupClosedHandler) {
+					closingPopup.Closed = null;
 				}
 			} catch (_e) { }
+			this._modalPopupClosedHandler = null;
 
 			const animated = this._modalAnimatedOptions && this._modalAnimatedOptions.length ? !!this._modalAnimatedOptions.pop() : true;
 
 			const finalize = () => {
-				try {
-					if (this._modalPrevHorizontalAlignment !== undefined) {
-						this.horizontalAlignment = this._modalPrevHorizontalAlignment;
-					}
-					if (this._modalPrevVerticalAlignment !== undefined) {
-						this.verticalAlignment = this._modalPrevVerticalAlignment;
-					}
-					if (this._modalPrevWidth !== undefined) {
-						this.width = this._modalPrevWidth;
-					}
-					if (this._modalPrevHeight !== undefined) {
-						this.height = this._modalPrevHeight;
-					}
+				const isStillCurrent = this._modalGeneration === closingGen;
+				if (isStillCurrent) {
 					try {
-						if (this._modalPrevNativeHorizontalAlignment !== undefined) {
-							(this.nativeViewProtected as any).HorizontalAlignment = this._modalPrevNativeHorizontalAlignment;
+						if (this._modalPrevHorizontalAlignment !== undefined) {
+							this.horizontalAlignment = this._modalPrevHorizontalAlignment;
 						}
-						if (this._modalPrevNativeVerticalAlignment !== undefined) {
-							(this.nativeViewProtected as any).VerticalAlignment = this._modalPrevNativeVerticalAlignment;
+						if (this._modalPrevVerticalAlignment !== undefined) {
+							this.verticalAlignment = this._modalPrevVerticalAlignment;
 						}
-						if (this._modalPrevNativeWidth !== undefined) {
-							(this.nativeViewProtected as any).Width = this._modalPrevNativeWidth;
+						if (this._modalPrevWidth !== undefined) {
+							this.width = this._modalPrevWidth;
 						}
-						if (this._modalPrevNativeHeight !== undefined) {
-							(this.nativeViewProtected as any).Height = this._modalPrevNativeHeight;
+						if (this._modalPrevHeight !== undefined) {
+							this.height = this._modalPrevHeight;
 						}
+						try {
+							if (this._modalPrevNativeHorizontalAlignment !== undefined) {
+								(this.nativeViewProtected as any).HorizontalAlignment = this._modalPrevNativeHorizontalAlignment;
+							}
+							if (this._modalPrevNativeVerticalAlignment !== undefined) {
+								(this.nativeViewProtected as any).VerticalAlignment = this._modalPrevNativeVerticalAlignment;
+							}
+							if (this._modalPrevNativeWidth !== undefined) {
+								(this.nativeViewProtected as any).Width = this._modalPrevNativeWidth;
+							}
+							if (this._modalPrevNativeHeight !== undefined) {
+								(this.nativeViewProtected as any).Height = this._modalPrevNativeHeight;
+							}
+						} catch (_e) { }
 					} catch (_e) { }
-				} catch (_e) { }
+				}
 
 				try {
-					if (this._modalPopup) {
-						this._modalPopup.IsOpen = false;
-						this._modalPopup.Child = null;
-						this._modalPopup = null;
+					if (closingPopup) {
+						try { closingPopup.IsOpen = false; } catch (_e) { }
+						try { closingPopup.Child = null; } catch (_e) { }
+						if (this._modalPopup === closingPopup) {
+							this._modalPopup = null;
+						}
 					}
-					if (this._modalOverlay) {
-						this._modalOverlay.Children.Clear();
-						this._modalOverlay = null;
+					if (closingOverlay) {
+						try { closingOverlay.Children.Clear(); } catch (_e) { }
+						if (this._modalOverlay === closingOverlay) {
+							this._modalOverlay = null;
+						}
 					}
 				} catch (_e) { }
 
-				this._isModalClosing = false;
+				if (isStillCurrent) {
+					this._isModalClosing = false;
+				}
 
 				whenClosedCallback();
 			};
 
-			if (animated && this._modalOverlay) {
+			if (animated && closingOverlay) {
 				try {
-					const from = typeof this._modalOverlay.Opacity === 'number' ? this._modalOverlay.Opacity : 1;
-					this._animateNativeOpacity(this._modalOverlay, from, 0, 240, finalize);
+					const from = typeof closingOverlay.Opacity === 'number' ? closingOverlay.Opacity : 1;
+					this._animateNativeOpacity(closingOverlay, from, 0, 240, finalize);
 				} catch (_e) {
 					finalize();
 				}
@@ -2134,6 +2198,30 @@ export class View extends ViewCommon {
 			}
 
 		} catch (_e) { }
+	}
+
+	private _cleanupModalListeners(): void {
+		if (this._modalOverlayDispose) {
+			try { this._modalOverlayDispose(); } catch (_e) { }
+			this._modalOverlayDispose = null;
+		}
+	}
+
+	private _disposeModalOverlay(): void {
+		this._modalGeneration += 1;
+		this._cleanupModalListeners();
+		if (this._modalPopup) {
+			try { this._modalPopup.Closed = null; } catch (_e) { }
+			try { this._modalPopup.IsOpen = false; } catch (_e) { }
+			try { this._modalPopup.Child = null; } catch (_e) { }
+			this._modalPopup = null;
+		}
+		if (this._modalOverlay) {
+			try { this._modalOverlay.Children.Clear(); } catch (_e) { }
+			this._modalOverlay = null;
+		}
+		this._modalPopupClosedHandler = null;
+		this._isModalClosing = false;
 	}
 }
 

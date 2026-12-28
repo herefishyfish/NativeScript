@@ -6,6 +6,14 @@ import { Color } from '../../color';
 
 export * from './editable-text-base-common';
 
+function isTextBox(nv: any): nv is Microsoft.UI.Xaml.Controls.TextBox {
+	return typeof nv?.Text !== 'undefined';
+}
+
+function isPasswordBox(nv: any): nv is Microsoft.UI.Xaml.Controls.PasswordBox {
+	return typeof nv?.Password !== 'undefined';
+}
+
 export abstract class EditableTextBase extends EditableTextBaseCommon {
 	public nativeViewProtected: Microsoft.UI.Xaml.Controls.TextBox | Microsoft.UI.Xaml.Controls.PasswordBox;
 
@@ -18,6 +26,25 @@ export abstract class EditableTextBase extends EditableTextBaseCommon {
 		this._attachTextChangeListener();
 	}
 
+	public disposeNativeView(): void {
+		this._detachTextChangeListener();
+		super.disposeNativeView();
+	}
+
+	public _detachTextChangeListener(target?: Microsoft.UI.Xaml.Controls.TextBox | Microsoft.UI.Xaml.Controls.PasswordBox | null): void {
+		const nv = target ?? this.nativeViewProtected;
+		if (nv) {
+			try {
+				if (isTextBox(nv)) {
+					nv.TextChanged = null as never;
+				} else if (isPasswordBox(nv)) {
+					nv.PasswordChanged = null as never;
+				}
+			} catch (_e) {}
+		}
+		this._textChangeDelegate = null;
+	}
+
 	// Wires the native text-change event so typing flows back into the framework (valueFormatter,
 	// `textChange`). Re-callable because TextField swaps its native view on `secure`.
 	public _attachTextChangeListener(): void {
@@ -26,20 +53,18 @@ export abstract class EditableTextBase extends EditableTextBaseCommon {
 			return;
 		}
 		const ref = new WeakRef(this);
-		const asTextBox = nv as Microsoft.UI.Xaml.Controls.TextBox;
-		const asPassword = nv as Microsoft.UI.Xaml.Controls.PasswordBox;
-		if (typeof asTextBox.Text !== 'undefined') {
+		if (isTextBox(nv)) {
 			this._textChangeDelegate = NSWinRT.asDelegate('Microsoft.UI.Xaml.Controls.TextChangedEventHandler', (sender: any) => {
 				const owner = ref.deref();
 				if (owner) owner._onNativeTextChanged((sender as Microsoft.UI.Xaml.Controls.TextBox).Text ?? '');
 			});
-			asTextBox.TextChanged = this._textChangeDelegate;
-		} else if (typeof asPassword.Password !== 'undefined') {
+			nv.TextChanged = this._textChangeDelegate;
+		} else if (isPasswordBox(nv)) {
 			this._textChangeDelegate = NSWinRT.asDelegate('Microsoft.UI.Xaml.RoutedEventHandler', (sender: any) => {
 				const owner = ref.deref();
 				if (owner) owner._onNativeTextChanged((sender as Microsoft.UI.Xaml.Controls.PasswordBox).Password ?? '');
 			});
-			asPassword.PasswordChanged = this._textChangeDelegate;
+			nv.PasswordChanged = this._textChangeDelegate;
 		}
 	}
 
